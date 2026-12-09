@@ -292,7 +292,7 @@ func buildFieldMap(structType reflect.Type, structVal reflect.Value, skipCodes m
 	// Codes already emitted by populated repeating slices suppress their scalar
 	// counterparts so dual-mapped fields (D0 scalar + F6 repeating slice) are
 	// not serialized twice.
-	skipCodes = mergeSliceFieldCodes(baseType, baseVal, skipCodes)
+	skipCodes = mergeSliceFieldCodes(baseType, baseVal, skipCodes, version)
 
 	rawFieldMap := make(map[int]string)
 
@@ -342,7 +342,10 @@ func buildFieldMapEntries(field reflect.StructField, baseVal reflect.Value, skip
 		// send e.g. UF=11 over 5 additional messages) is deliberately
 		// corrected, and an omitted required count (UH/FQ sent with no UF) is
 		// supplied, so rebuilt messages are internally consistent.
-		if count, ok := derivedCount(baseVal, &fieldAttribute, itemIndex); ok {
+		if count, ok := derivedCount(baseVal, &fieldAttribute, itemIndex, version); ok {
+			if count == 0 {
+				return nil, nil
+			}
 			return buildCountField(fieldAttribute, count, skipCodes, version)
 		}
 		// No derivable count (empty slice, or a per-item counter outside a
@@ -382,12 +385,14 @@ func buildCountField(fieldAttribute serde.FieldAttribute, count int, skipCodes m
 	return map[int]string{fieldAttribute.Order: rawField}, nil
 }
 
-// derivedCount resolves the automatic value for a countfor-tagged field:
-// the length of the named sibling slice, or the element's 1-based position
-// for countfor=index. ok is false when no value can be derived, e.g. the
-// slice is empty (a supplied count may still be meaningful for dual-mapped
-// D0 scalar fields).
-func derivedCount(baseVal reflect.Value, fieldAttribute *serde.FieldAttribute, itemIndex int) (int, bool) {
+// derivedCount resolves the automatic value for a countfor-tagged field: the number of items present in the named
+// sibling slice, or the element's 1-based position among them for countfor=index. ok is false when no value can be
+// derived, e.g. the slice is empty (a supplied count may still be meaningful for dual-mapped D0 scalar fields). A
+// count of 0 with ok true means every item was removed, so the counter must be omitted rather than fall back to a
+// supplied value that still counts the removed items.
+func derivedCount(baseVal reflect.Value, fieldAttribute *serde.FieldAttribute, itemIndex int,
+	version string) (int, bool) {
+
 	if fieldAttribute.CountFor == serde.CountForIndex {
 		if itemIndex == noItemIndex {
 			return 0, false
@@ -400,11 +405,13 @@ func derivedCount(baseVal reflect.Value, fieldAttribute *serde.FieldAttribute, i
 		return 0, false
 	}
 
-	return sliceVal.Len(), true
+	return presentItemCount(sliceVal, version), true
 }
 
-// Union of skipCodes and the field codes contained in non-empty slice fields.
-func mergeSliceFieldCodes(baseType reflect.Type, baseVal reflect.Value, skipCodes map[string]bool) map[string]bool {
+// Union of skipCodes and the field codes contained in slice fields with items present.
+func mergeSliceFieldCodes(baseType reflect.Type, baseVal reflect.Value, skipCodes map[string]bool,
+	version string) map[string]bool {
+
 	var merged map[string]bool
 
 	for i := 0; i < baseType.NumField(); i++ {
@@ -415,7 +422,7 @@ func mergeSliceFieldCodes(baseType reflect.Type, baseVal reflect.Value, skipCode
 		}
 
 		fieldVal := baseVal.FieldByName(field.Name)
-		if !fieldVal.IsValid() || fieldVal.Len() == 0 {
+		if !fieldVal.IsValid() || presentItemCount(fieldVal, version) == 0 {
 			continue
 		}
 
@@ -529,14 +536,19 @@ func buildSliceField(fieldVal reflect.Value, version string) (map[int]string, er
 
 	builder := strings.Builder{}
 	order := math.MaxInt
+	itemIndex := 0
 
 	for i := 0; i < fieldVal.Len(); i++ {
 		element := fieldVal.Index(i)
+		if !itemHasValue(element, version) {
+			continue
+		}
 
-		fm, err := buildFieldMap(element.Type(), element, nil, i, version)
+		fm, err := buildFieldMap(element.Type(), element, nil, itemIndex, version)
 		if err != nil {
 			return rawFieldMap, err
 		}
+		itemIndex++
 
 		elementOrder := writeSortedFieldMap(&builder, fm)
 		if elementOrder < order {
@@ -550,6 +562,92 @@ func buildSliceField(fieldVal reflect.Value, version string) (map[int]string, er
 	}
 
 	return rawFieldMap, nil
+}
+
+// presentItemCount counts the items of a repeating slice that hold a value.
+func presentItemCount(sliceVal reflect.Value, version string) int {
+	count := 0
+	for i := 0; i < sliceVal.Len(); i++ {
+		if itemHasValue(sliceVal.Index(i), version) {
+			count++
+		}
+	}
+	return count
+}
+
+var dynamicStructType = reflect.TypeOf(dynamic.DynamicStruct{})
+
+// itemHasValue reports whether a repeating item would write any field other than its counters. An item whose fields
+// are all nil is how a caller removes it, the same way a nil field is left out, so it is not counted, numbered or
+// written; a field set to an empty value ("" or 0) keeps its item. Counters are ignored because a parsed item keeps
+// them after its values are cleared, which would otherwise make it impossible to remove.
+func itemHasValue(item reflect.Value, version string) bool {
+	baseVal := reflectionutils.GetElementValue(item)
+
+	// Comparing the type before calling Interface() keeps every non-dynamic item from being copied to the heap on
+	// each walk.
+	if baseVal.IsValid() && baseVal.Type() == dynamicStructType {
+		ds := baseVal.Interface().(dynamic.DynamicStruct)
+		if ds.DynamicType == nil || ds.Value == nil {
+			return true
+		}
+		baseVal = reflectionutils.GetElementValue(reflect.ValueOf(ds.Value))
+	}
+
+	if baseVal.Kind() != reflect.Struct {
+		return false
+	}
+
+	for i := 0; i < baseVal.NumField(); i++ {
+		field := baseVal.Type().Field(i)
+
+		attr, err := serde.GetFieldAttribute(field.Tag.Get(serde.FieldTag))
+		if err != nil {
+			return true
+		}
+		if code, order, ok := dynamic.ParseFieldName(field.Name); ok {
+			attr.Code = code
+			attr.Order = order
+		}
+
+		if attr.CountFor != serde.Empty || fieldOmittedForVersion(&attr, version) {
+			continue
+		}
+
+		if fieldHasValue(baseVal.Field(i), &attr, version) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// fieldHasValue reports whether a field would be written, without building it. It mirrors how buildStructField,
+// buildPointerField, buildScalarField and buildField decide what to write: if those rules change and this does not,
+// counters will count items that write nothing, or drop items that still hold values.
+func fieldHasValue(fieldVal reflect.Value, attr *serde.FieldAttribute, version string) bool {
+	switch fieldVal.Kind() {
+	case reflect.Struct:
+		return itemHasValue(fieldVal, version)
+
+	case reflect.Pointer:
+		if fieldVal.IsNil() {
+			return false
+		}
+		if attr.Order <= 0 {
+			return itemHasValue(fieldVal.Elem(), version)
+		}
+		if t, ok := fieldVal.Interface().(*time.Time); ok {
+			return !t.IsZero()
+		}
+		return true
+
+	case reflect.Slice, reflect.Array:
+		return presentItemCount(fieldVal, version) > 0
+
+	default:
+		return attr.Order > 0
+	}
 }
 
 // writeSortedFieldMap appends the map values to the builder in order and
