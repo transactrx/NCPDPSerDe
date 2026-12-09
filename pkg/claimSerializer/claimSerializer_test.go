@@ -1114,3 +1114,40 @@ func Test_D0BillingRequestSerializationIsStable(t *testing.T) {
 		t.Errorf("D0 serialization is not a fixed point.\nFirst:  %q\nSecond: %q", normalized, stable)
 	}
 }
+
+// A blank 101-A1 BIN (six leading spaces on a D0 request) is header data, not
+// framing: the whole 56-byte header must survive deserialization and re-emit
+// byte-identically, and the serialized form must be a fixed point. (Body
+// fields may normalize once, e.g. canonical numeric re-emission, so only the
+// header is compared against the original wire bytes.)
+func Test_BlankBinRoundTripsUnchanged(t *testing.T) {
+	blankBinClaim := "      " + REQUEST_B1[6:]
+
+	roundTrip := func(raw string) string {
+		i, err := claimdeserializer.Deserialize(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		item, ok := i.(request.Billing)
+		if !ok {
+			t.Fatalf("expected request.Billing.  Got: %T", i)
+		}
+
+		serialized, err := Serialize(&item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return serialized
+	}
+
+	first := roundTrip(blankBinClaim)
+	if first[:56] != blankBinClaim[:56] {
+		t.Errorf("blank-BIN header did not round-trip.\nWanted: %q\nGot:    %q", blankBinClaim[:56], first[:56])
+	}
+
+	second := roundTrip(first)
+	if second != first {
+		t.Errorf("blank-BIN serialization is not a fixed point.\nFirst:  %q\nSecond: %q", first[:60], second[:60])
+	}
+}
