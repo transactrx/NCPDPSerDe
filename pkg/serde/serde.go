@@ -204,6 +204,14 @@ func RegisterTypes() {
 		registerType("N2|request", (*request.InformationReversal)(nil))
 		registerType("N3|request", (*request.InformationRebill)(nil))
 
+		// Q1/Q2 are the platform's legacy cash data-collection codes, not
+		// standard NCPDP: structurally they are B1/B2 transmissions whose
+		// transaction code marks the claim source as cash (the claim
+		// processor treats every Q-prefixed code as cash). Q1 mirrors B1
+		// (billing) and Q2 mirrors B2 (reversal); there is no Q3.
+		registerType("Q1|request", (*request.Billing)(nil))
+		registerType("Q2|request", (*request.Reversal)(nil))
+
 		// Response types
 		registerType("B1|response", (*response.Billing)(nil))
 		registerType("B2|response", (*response.Reversal)(nil))
@@ -223,6 +231,12 @@ func RegisterTypes() {
 		registerType("N1|response", (*response.Information)(nil))
 		registerType("N2|response", (*response.InformationReversal)(nil))
 		registerType("N3|response", (*response.InformationRebill)(nil))
+
+		// Cash responses echo the request's Q code (the claim processor's
+		// captured response keeps the request transaction code), so the
+		// response side needs the same aliases.
+		registerType("Q1|response", (*response.Billing)(nil))
+		registerType("Q2|response", (*response.Reversal)(nil))
 	})
 }
 

@@ -36,8 +36,8 @@ func findField(t *testing.T, meta *Metadata, typeName, fieldName string) Field {
 func TestBuildExportsAllRegisteredTransactions(t *testing.T) {
 	meta := buildOrFail(t)
 
-	if len(meta.Transactions) != 36 {
-		t.Errorf("expected 36 registered transactions, got %d", len(meta.Transactions))
+	if len(meta.Transactions) != 40 {
+		t.Errorf("expected 40 registered transactions, got %d", len(meta.Transactions))
 	}
 
 	if meta.Transactions["B1|request"] != "request.Billing" {
