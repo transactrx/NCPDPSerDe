@@ -1091,3 +1091,66 @@ func Test_F6UnknownSegmentsRespectGroupBoundary(t *testing.T) {
 		t.Errorf("Claim dynamic segment count mismatch. Wanted: 1 (AM99)   Got: %v", len(claim.DynamicSegments))
 	}
 }
+
+// A blank 101-A1 BIN arrives as six leading spaces on a D0 request. Those
+// spaces are header data, not transport framing: trimming them shifts every
+// header offset and turns a parseable transmission into a misleading
+// type-detection failure (seen in production). The blank BIN must survive
+// type detection, header parsing, and real framing around it.
+func Test_BlankBinSurvivesFrameTrim(t *testing.T) {
+	blankBinClaim := "      " + REQUEST_B1[6:]
+
+	for name, rawData := range map[string]string{
+		"bare":              blankBinClaim,
+		"with CRLF framing": "\r\n" + blankBinClaim + "\r\n",
+		"with ETX framing":  blankBinClaim + string(ncpdp.ETX),
+	} {
+		i, err := Deserialize(rawData)
+		if err != nil {
+			t.Errorf("%v: %v", name, err)
+			continue
+		}
+
+		obj, ok := i.(request.Billing)
+		if !ok {
+			t.Errorf("%v: expected request.Billing.  Got: %T", name, i)
+			continue
+		}
+
+		header := obj.Header.Value
+		if header.Bin != "" {
+			t.Errorf("%v: blank BIN must parse as empty.  Got: %q", name, header.Bin)
+		}
+		if header.TransactionCode != "B1" {
+			t.Errorf("%v: transaction code mismatch. Wanted: B1   Got: %q", name, header.TransactionCode)
+		}
+		if !strings.HasPrefix(obj.Header.RawValue, "      D0B1") {
+			t.Errorf("%v: raw header must keep the blank BIN bytes.  Got: %q", name, obj.Header.RawValue[:10])
+		}
+	}
+}
+
+// trimClaimFrame strips transport framing but must not eat leading spaces
+// that are blank fixed-width header data.
+func Test_TrimClaimFrameKeepsBlankHeaderFields(t *testing.T) {
+	blankBinClaim := "      " + REQUEST_B1[6:]
+
+	tests := map[string]struct {
+		raw  string
+		want string
+	}{
+		"no framing":                     {REQUEST_B1, REQUEST_B1},
+		"whitespace framing trimmed":     {"\r\n  \t" + REQUEST_B1 + "\r\n", REQUEST_B1},
+		"blank BIN kept":                 {blankBinClaim, blankBinClaim},
+		"blank BIN kept inside framing":  {"\r\n" + blankBinClaim + "\r\n", blankBinClaim},
+		"partially blank BIN kept":       {"   151" + REQUEST_B1[6:], "   151" + REQUEST_B1[6:]},
+		"unalignable spaces trimmed":     {"  garbage", "garbage"},
+		"all whitespace trimmed to zero": {" \r\n ", ""},
+	}
+
+	for name, test := range tests {
+		if got := trimClaimFrame(test.raw); got != test.want {
+			t.Errorf("%v: trimClaimFrame mismatch.\nWanted: %q\nGot:    %q", name, test.want, got)
+		}
+	}
+}

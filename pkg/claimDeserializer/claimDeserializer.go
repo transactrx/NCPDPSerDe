@@ -34,9 +34,45 @@ const (
 // whitespace (which would throw off header-offset detection) and trailing
 // CR/LF line endings. Trailing blanks are left intact — they belong to the
 // last field's value (e.g. a blank-padded H6) and must round-trip unchanged.
+//
+// Leading spaces are not always framing: a blank fixed-width field at the
+// start of the header (e.g. a blank 101-A1 BIN on a D0 request) arrives as
+// leading spaces, and trimming them shifts every header offset, turning a
+// parseable transmission into a misleading type-detection failure. The full
+// trim applies only while it leaves the first separator at a known header
+// length (or the data had no leading whitespace at all); otherwise the spaces
+// touching the header are re-attached when keeping them restores one.
 func trimClaimFrame(raw string) string {
-	raw = strings.TrimLeftFunc(raw, unicode.IsSpace)
-	return strings.TrimRight(raw, "\r\n")
+	raw = strings.TrimRight(raw, "\r\n")
+
+	trimmed := strings.TrimLeftFunc(raw, unicode.IsSpace)
+	if len(trimmed) == len(raw) || isKnownHeaderLength(firstSeparatorIndex(trimmed)) {
+		return trimmed
+	}
+
+	// The trailing spaces of the leading-whitespace run sit flush against the
+	// header, where a blank fixed-width field would be; CR/LF/tabs before them
+	// are framing regardless.
+	framing := raw[:len(raw)-len(trimmed)]
+	blanks := len(framing) - len(strings.TrimRight(framing, " "))
+	if blanks > 0 && isKnownHeaderLength(firstSeparatorIndex(raw[len(framing)-blanks:])) {
+		return raw[len(framing)-blanks:]
+	}
+
+	return trimmed
+}
+
+// firstSeparatorIndex returns the index of the first NCPDP separator byte, or
+// -1 when none is present. In a well-formed transmission this is the header
+// length.
+func firstSeparatorIndex(raw string) int {
+	return stringutils.IndexOfAny(raw, 0, []byte{ncpdp.FIELD, ncpdp.SEGMENT, ncpdp.GROUP})
+}
+
+// isKnownHeaderLength reports whether a first-separator index matches one of
+// the fixed header lengths.
+func isKnownHeaderLength(idx int) bool {
+	return idx == dZeroRequestLength || idx == f6RequestLength || idx == dZeroResponseLength
 }
 
 // Parse raw data.
@@ -47,18 +83,18 @@ func Deserialize(rawClaimString string) (interface{}, error) {
 	rawClaimString = trimClaimFrame(rawClaimString)
 
 	// Determine type by first separator index
-	firstSeparatorIndex := stringutils.IndexOfAny(rawClaimString, 0, []byte{ncpdp.FIELD, ncpdp.SEGMENT, ncpdp.GROUP})
-	if firstSeparatorIndex == -1 {
+	separatorIndex := firstSeparatorIndex(rawClaimString)
+	if separatorIndex == -1 {
 		return nil, fmt.Errorf("improperly formatted data: no NCPDP separators present")
 	}
 
 	// Assume request
-	if firstSeparatorIndex == dZeroRequestLength || firstSeparatorIndex == f6RequestLength {
+	if separatorIndex == dZeroRequestLength || separatorIndex == f6RequestLength {
 		return DeserializeRequest(rawClaimString)
 	}
 
 	// Assume response
-	if firstSeparatorIndex == dZeroResponseLength {
+	if separatorIndex == dZeroResponseLength {
 		return DeserializeResponse(rawClaimString)
 	}
 
@@ -71,7 +107,7 @@ func Deserialize(rawClaimString string) (interface{}, error) {
 // cause (response fed to the request parser or vice versa, leading garbage, a
 // truncated header) instead of only echoing those bytes.
 func headerShapeHint(rawClaimString string, parsingRequest bool) string {
-	idx := stringutils.IndexOfAny(rawClaimString, 0, []byte{ncpdp.FIELD, ncpdp.SEGMENT, ncpdp.GROUP})
+	idx := firstSeparatorIndex(rawClaimString)
 
 	switch {
 	case idx == dZeroRequestLength || idx == f6RequestLength:
@@ -189,8 +225,7 @@ func deserializeRaw(rawClaimString string, claimType reflect.Type, claimObjectRe
 	rawClaimString = strings.ReplaceAll(rawClaimString, string(ncpdp.ETX), "")
 	rawClaimString = trimClaimFrame(rawClaimString)
 
-	firstSeparatorIndex := stringutils.IndexOfAny(rawClaimString, 0, []byte{ncpdp.FIELD, ncpdp.SEGMENT, ncpdp.GROUP})
-	if firstSeparatorIndex == -1 {
+	if firstSeparatorIndex(rawClaimString) == -1 {
 		return nil, fmt.Errorf("improperly formatted data: no NCPDP separators present")
 	}
 
