@@ -1091,3 +1091,62 @@ func Test_F6UnknownSegmentsRespectGroupBoundary(t *testing.T) {
 		t.Errorf("Claim dynamic segment count mismatch. Wanted: 1 (AM99)   Got: %v", len(claim.DynamicSegments))
 	}
 }
+
+// Q1/Q2 are the platform's legacy cash data-collection codes, not standard
+// NCPDP: structurally they are B1/B2 transmissions whose transaction code
+// marks the claim source as cash. They must route to the billing/reversal
+// models on both paths — cash responses echo the request's Q code.
+func Test_CanParseCashDataCollection(t *testing.T) {
+	tests := []struct {
+		name     string
+		raw      string
+		wantType string
+	}{
+		{"Q1 request", REQUEST_B1[:8] + "Q1" + REQUEST_B1[10:], "request.Billing"},
+		{"Q2 request", REQUEST_B2[:8] + "Q2" + REQUEST_B2[10:], "request.Reversal"},
+		{"Q1 response", RESPONSE_B1[:2] + "Q1" + RESPONSE_B1[4:], "response.Billing"},
+		{"Q2 response", RESPONSE_B2[:2] + "Q2" + RESPONSE_B2[4:], "response.Reversal"},
+	}
+
+	for _, test := range tests {
+		i, err := Deserialize(test.raw)
+		if err != nil {
+			t.Errorf("%v: %v", test.name, err)
+			continue
+		}
+
+		if gotType := reflect.TypeOf(i).String(); gotType != test.wantType {
+			t.Errorf("%v: type mismatch. Wanted: %v   Got: %v", test.name, test.wantType, gotType)
+			continue
+		}
+
+		code := reflect.ValueOf(i).FieldByName("Header").FieldByName("Value").FieldByName("TransactionCode").String()
+		if code != test.raw[:2] && code != test.name[:2] {
+			t.Errorf("%v: transaction code mismatch. Got: %q", test.name, code)
+		}
+	}
+}
+
+// A cash claim with a blank BIN is the combination support actually sees on
+// legacy feeds: both quirks must hold at once.
+func Test_CanParseCashDataCollectionWithBlankBin(t *testing.T) {
+	q1BlankBin := "      " + REQUEST_B1[6:8] + "Q1" + REQUEST_B1[10:]
+
+	i, err := Deserialize(q1BlankBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	obj, ok := i.(request.Billing)
+	if !ok {
+		t.Fatalf("expected request.Billing.  Got: %T", i)
+	}
+
+	header := obj.Header.Value
+	if header.Bin != "" {
+		t.Errorf("blank BIN must parse as empty.  Got: %q", header.Bin)
+	}
+	if header.TransactionCode != "Q1" {
+		t.Errorf("transaction code mismatch. Wanted: Q1   Got: %q", header.TransactionCode)
+	}
+}
