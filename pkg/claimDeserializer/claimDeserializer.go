@@ -41,7 +41,8 @@ const (
 // parseable transmission into a misleading type-detection failure. The full
 // trim applies only while it leaves the first separator at a known header
 // length (or the data had no leading whitespace at all); otherwise the spaces
-// touching the header are re-attached when keeping them restores one.
+// touching the header are re-attached when keeping some of them restores a
+// known header length AND the result is plausibly a header of that shape.
 func trimClaimFrame(raw string) string {
 	raw = strings.TrimRight(raw, "\r\n")
 
@@ -52,14 +53,54 @@ func trimClaimFrame(raw string) string {
 
 	// The trailing spaces of the leading-whitespace run sit flush against the
 	// header, where a blank fixed-width field would be; CR/LF/tabs before them
-	// are framing regardless.
+	// are framing regardless. The run's length alone cannot pick the split
+	// (space framing in front of a blank BIN would re-attach too many spaces,
+	// and with two extra spaces a 56-byte D0 header aligns like an F6
+	// request), so each known header length nominates how many spaces it
+	// needs and the candidate must also look like a header of that shape.
 	framing := raw[:len(raw)-len(trimmed)]
 	blanks := len(framing) - len(strings.TrimRight(framing, " "))
-	if blanks > 0 && isKnownHeaderLength(firstSeparatorIndex(raw[len(framing)-blanks:])) {
-		return raw[len(framing)-blanks:]
+	trimmedIdx := firstSeparatorIndex(trimmed)
+	if trimmedIdx < 0 {
+		return trimmed
+	}
+
+	for _, headerLength := range []int{dZeroRequestLength, dZeroResponseLength, f6RequestLength} {
+		keep := headerLength - trimmedIdx
+		if keep < 1 || keep > blanks {
+			continue
+		}
+		candidate := raw[len(framing)-keep:]
+		if blankLedHeaderPlausible(candidate, headerLength) {
+			return candidate
+		}
 	}
 
 	return trimmed
+}
+
+// blankLedHeaderPlausible reports whether a candidate that starts with
+// re-attached blank bytes is plausibly a transmission whose header has the
+// given length. Alignment alone cannot decide; the fixed-width field behind
+// the blank one must still be readable for the shape to make sense. The
+// readable-bytes test deliberately avoids the known-version table: unknown
+// versions parse with D0-era behavior throughout this library, and a blank
+// BIN on such a transmission must survive too.
+func blankLedHeaderPlausible(candidate string, headerLength int) bool {
+	switch headerLength {
+	case dZeroRequestLength:
+		// D0-era request: the version follows the blank-led 6-char BIN.
+		return !strings.Contains(candidate[6:8], " ")
+
+	case dZeroResponseLength:
+		// Response: the transaction code follows the blank 2-char version.
+		return !strings.Contains(candidate[2:4], " ")
+
+	default:
+		// vEB+ (e.g. F6) request headers lead with the version itself, so
+		// they can never start blank and still be detectable.
+		return false
+	}
 }
 
 // firstSeparatorIndex returns the index of the first NCPDP separator byte, or

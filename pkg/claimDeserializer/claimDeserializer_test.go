@@ -1131,9 +1131,14 @@ func Test_BlankBinSurvivesFrameTrim(t *testing.T) {
 }
 
 // trimClaimFrame strips transport framing but must not eat leading spaces
-// that are blank fixed-width header data.
+// that are blank fixed-width header data. Space framing in front of a blank
+// field must not fool the split either: each known header length nominates
+// how many spaces it needs, and the candidate must look like a header of that
+// shape (a readable version behind a blank BIN, a readable transaction code
+// behind a blank response version).
 func Test_TrimClaimFrameKeepsBlankHeaderFields(t *testing.T) {
 	blankBinClaim := "      " + REQUEST_B1[6:]
+	blankVersionResponse := "  " + RESPONSE_B1[2:]
 
 	tests := map[string]struct {
 		raw  string
@@ -1146,6 +1151,18 @@ func Test_TrimClaimFrameKeepsBlankHeaderFields(t *testing.T) {
 		"partially blank BIN kept":       {"   151" + REQUEST_B1[6:], "   151" + REQUEST_B1[6:]},
 		"unalignable spaces trimmed":     {"  garbage", "garbage"},
 		"all whitespace trimmed to zero": {" \r\n ", ""},
+
+		// One framing space before a blank BIN: the 7-space run must give
+		// back exactly 6, not fail to align.
+		"blank BIN behind one framing space": {" " + blankBinClaim, blankBinClaim},
+		// Two framing spaces before a blank BIN: re-attaching the whole
+		// 8-space run would align like an F6 request (58); the D0 shape
+		// (readable version at bytes 6-8) must win with exactly 6.
+		"blank BIN behind two framing spaces": {"  " + blankBinClaim, blankBinClaim},
+		"blank BIN behind CRLF and spaces":    {"\r\n  " + blankBinClaim, blankBinClaim},
+
+		"blank response version kept":           {blankVersionResponse, blankVersionResponse},
+		"blank response version behind framing": {"\r\n  " + blankVersionResponse, blankVersionResponse},
 	}
 
 	for name, test := range tests {
