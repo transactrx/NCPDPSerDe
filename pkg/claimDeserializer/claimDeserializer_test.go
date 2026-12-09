@@ -1121,8 +1121,8 @@ func Test_CanParseCashDataCollection(t *testing.T) {
 		}
 
 		code := reflect.ValueOf(i).FieldByName("Header").FieldByName("Value").FieldByName("TransactionCode").String()
-		if code != test.raw[:2] && code != test.name[:2] {
-			t.Errorf("%v: transaction code mismatch. Got: %q", test.name, code)
+		if want := test.name[:2]; code != want {
+			t.Errorf("%v: transaction code mismatch. Wanted: %v   Got: %q", test.name, want, code)
 		}
 	}
 }
