@@ -1091,3 +1091,142 @@ func Test_F6UnknownSegmentsRespectGroupBoundary(t *testing.T) {
 		t.Errorf("Claim dynamic segment count mismatch. Wanted: 1 (AM99)   Got: %v", len(claim.DynamicSegments))
 	}
 }
+
+// Q1/Q2 are the platform's legacy cash data-collection codes, not standard
+// NCPDP: structurally they are B1/B2 transmissions whose transaction code
+// marks the claim source as cash. They must route to the billing/reversal
+// models on both paths — cash responses echo the request's Q code.
+func Test_CanParseCashDataCollection(t *testing.T) {
+	tests := []struct {
+		name     string
+		raw      string
+		wantType string
+	}{
+		{"Q1 request", REQUEST_B1[:8] + "Q1" + REQUEST_B1[10:], "request.Billing"},
+		{"Q2 request", REQUEST_B2[:8] + "Q2" + REQUEST_B2[10:], "request.Reversal"},
+		{"Q1 response", RESPONSE_B1[:2] + "Q1" + RESPONSE_B1[4:], "response.Billing"},
+		{"Q2 response", RESPONSE_B2[:2] + "Q2" + RESPONSE_B2[4:], "response.Reversal"},
+	}
+
+	for _, test := range tests {
+		i, err := Deserialize(test.raw)
+		if err != nil {
+			t.Errorf("%v: %v", test.name, err)
+			continue
+		}
+
+		if gotType := reflect.TypeOf(i).String(); gotType != test.wantType {
+			t.Errorf("%v: type mismatch. Wanted: %v   Got: %v", test.name, test.wantType, gotType)
+			continue
+		}
+
+		code := reflect.ValueOf(i).FieldByName("Header").FieldByName("Value").FieldByName("TransactionCode").String()
+		if want := test.name[:2]; code != want {
+			t.Errorf("%v: transaction code mismatch. Wanted: %v   Got: %q", test.name, want, code)
+		}
+	}
+}
+
+// A cash claim with a blank BIN is the combination support actually sees on
+// legacy feeds: both quirks must hold at once.
+func Test_CanParseCashDataCollectionWithBlankBin(t *testing.T) {
+	q1BlankBin := "      " + REQUEST_B1[6:8] + "Q1" + REQUEST_B1[10:]
+
+	i, err := Deserialize(q1BlankBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	obj, ok := i.(request.Billing)
+	if !ok {
+		t.Fatalf("expected request.Billing.  Got: %T", i)
+	}
+
+	header := obj.Header.Value
+	if header.Bin != "" {
+		t.Errorf("blank BIN must parse as empty.  Got: %q", header.Bin)
+	}
+	if header.TransactionCode != "Q1" {
+		t.Errorf("transaction code mismatch. Wanted: Q1   Got: %q", header.TransactionCode)
+	}
+}
+
+// A blank 101-A1 BIN arrives as six leading spaces on a D0 request. Those
+// spaces are header data, not transport framing: trimming them shifts every
+// header offset and turns a parseable transmission into a misleading
+// type-detection failure (seen in production). The blank BIN must survive
+// type detection, header parsing, and real framing around it.
+func Test_BlankBinSurvivesFrameTrim(t *testing.T) {
+	blankBinClaim := "      " + REQUEST_B1[6:]
+
+	for name, rawData := range map[string]string{
+		"bare":              blankBinClaim,
+		"with CRLF framing": "\r\n" + blankBinClaim + "\r\n",
+		"with ETX framing":  blankBinClaim + string(ncpdp.ETX),
+	} {
+		i, err := Deserialize(rawData)
+		if err != nil {
+			t.Errorf("%v: %v", name, err)
+			continue
+		}
+
+		obj, ok := i.(request.Billing)
+		if !ok {
+			t.Errorf("%v: expected request.Billing.  Got: %T", name, i)
+			continue
+		}
+
+		header := obj.Header.Value
+		if header.Bin != "" {
+			t.Errorf("%v: blank BIN must parse as empty.  Got: %q", name, header.Bin)
+		}
+		if header.TransactionCode != "B1" {
+			t.Errorf("%v: transaction code mismatch. Wanted: B1   Got: %q", name, header.TransactionCode)
+		}
+		if !strings.HasPrefix(obj.Header.RawValue, "      D0B1") {
+			t.Errorf("%v: raw header must keep the blank BIN bytes.  Got: %q", name, obj.Header.RawValue[:10])
+		}
+	}
+}
+
+// trimClaimFrame strips transport framing but must not eat leading spaces
+// that are blank fixed-width header data. Space framing in front of a blank
+// field must not fool the split either: each known header length nominates
+// how many spaces it needs, and the candidate must look like a header of that
+// shape (a readable version behind a blank BIN, a readable transaction code
+// behind a blank response version).
+func Test_TrimClaimFrameKeepsBlankHeaderFields(t *testing.T) {
+	blankBinClaim := "      " + REQUEST_B1[6:]
+	blankVersionResponse := "  " + RESPONSE_B1[2:]
+
+	tests := map[string]struct {
+		raw  string
+		want string
+	}{
+		"no framing":                     {REQUEST_B1, REQUEST_B1},
+		"whitespace framing trimmed":     {"\r\n  \t" + REQUEST_B1 + "\r\n", REQUEST_B1},
+		"blank BIN kept":                 {blankBinClaim, blankBinClaim},
+		"blank BIN kept inside framing":  {"\r\n" + blankBinClaim + "\r\n", blankBinClaim},
+		"partially blank BIN kept":       {"   151" + REQUEST_B1[6:], "   151" + REQUEST_B1[6:]},
+		"unalignable spaces trimmed":     {"  garbage", "garbage"},
+		"all whitespace trimmed to zero": {" \r\n ", ""},
+
+		// One framing space before a blank BIN: the 7-space run must give
+		// back exactly 6, not fail to align.
+		"blank BIN behind one framing space": {" " + blankBinClaim, blankBinClaim},
+		// Two framing spaces before a blank BIN: re-attaching the whole
+		// 8-space run would align like an F6 request (58); the D0 shape
+		// (readable version at bytes 6-8) must win with exactly 6.
+		"blank BIN behind two framing spaces": {"  " + blankBinClaim, blankBinClaim},
+		"blank BIN behind CRLF and spaces":    {"\r\n  " + blankBinClaim, blankBinClaim},
+
+		"blank response version kept":           {blankVersionResponse, blankVersionResponse},
+		"blank response version behind framing": {"\r\n  " + blankVersionResponse, blankVersionResponse},
+	}
+
+	for name, test := range tests {
+		if got := trimClaimFrame(test.raw); got != test.want {
+			t.Errorf("%v: trimClaimFrame mismatch.\nWanted: %q\nGot:    %q", name, test.want, got)
+		}
+	}
+}
